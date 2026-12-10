@@ -1,15 +1,14 @@
-from sklearn.metrics import (
-    roc_auc_score, 
-    precision_recall_curve, 
-    auc, 
-    f1_score, 
-    average_precision_score
-)
+from sklearn.metrics import average_precision_score
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import Pipeline
+# from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
 # from sklearn.feature_selection import 
-from catboost import CatBoostClassifier
+from catboost import CatBoostClassifier, Pool
 import numpy as np
 import pandas as pd
+from argparse import ArgumentParser
 
 TRAIN_DAYS = pd.date_range("2022-08-23", "2022-10-01")
 VAL_DAYS = pd.date_range("2022-10-15", "2022-10-28")
@@ -26,28 +25,140 @@ def lift(y_true, y_score, k):
 
 
 def split_data(dataset):
-    day = dataset.index.get_level_value('day')
+    day = dataset.index.get_level_values('day')
     train = dataset.loc[day.isin(TRAIN_DAYS)]
     val = dataset.loc[day.isin(VAL_DAYS)]
     test = dataset.loc[day.isin(TEST_DAYS)]
     return train, val, test
 
-
-def imputation_nans(dataset: pd.DataFrame):
-    NotImplementedError
+def split_xy(frame):
+    return frame.drop(columns="churn_14d"), frame["churn_14d"].to_numpy()
 
 
 def get_model(boosting: bool, params: dict):
     if boosting:
-        model = CatBoostClassifier(
-
-        )
+        model = CatBoostClassifier(**params)
     else:
-        model = LogisticRegression(
-            penalty="elasticnet",
-            random_state=42
-        )
+        model = Pipeline([
+            ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
+            ("scaler", StandardScaler()),
+            ("logreg", LogisticRegression(solver="saga", max_iter=1000, random_state=random_state)),
+        ])
     return model
 
 
-dataset = pd.read_parquet('./dataset')
+def logreg(X_train, y_train, X_val, y_val, X_test, y_test):
+    best_val_ap = -1.0
+    best_model = None
+
+
+    for C in np.linspace(0.1, 0.9, 3):
+        for l1_ratio in np.linspace(0.2, 1, 3):
+            model = get_model(boosting=False, params={})
+            model.set_params(logreg__C=C, logreg__l1_ratio=l1_ratio)
+            model.fit(X_train, y_train)
+
+            val_ap = average_precision_score(y_val, model.predict_proba(X_val)[:, 1])
+            if val_ap > best_val_ap:
+                best_val_ap = val_ap
+                best_model = model
+                print('New best val score:', best_val_ap)
+                lgrg= best_model.named_steps["logreg"]
+                print(f"Best C={lgrg.C:g}, l1_ratio={lgrg.l1_ratio:g}")
+
+    test_scores = best_model.predict_proba(X_test)[:, 1]
+    test_ap_score = average_precision_score(y_test, test_scores)
+    top_10_pct = int(np.ceil(len(y_test) * 0.10))
+    test_lift_at_10_pct = lift(y_test, test_scores, top_10_pct)
+
+    lgrg = best_model.named_steps["logreg"]
+    feature_names = best_model[:-1].get_feature_names_out()
+    weights = pd.Series(lgrg.coef_[0], index=feature_names)
+    
+    print(weights.sort_values(key=abs, ascending=False).head(20))
+    print(f"Val Average Precision: {best_val_ap:.4f}")
+    print(f"Test Average Precision: {test_ap_score:.4f}")
+    print(f"Test Lift@10%: {test_lift_at_10_pct:.4f}")
+    
+    
+def boosting(X_train, y_train, X_val, y_val, X_test, y_test):
+    params = {
+        "iterations": 1000,
+        "depth": 6,
+        "learning_rate": 0.1,
+        "eval_metric": "PRAUC",
+        "random_seed": 42,
+        "verbose": 100,
+        "task_type": "GPU",
+        "devices": "0",
+    }
+    best_val_ap = -1.0
+    best_model = None
+    for depth in (4, 6, 8):
+        for lr in (0.01, 0.03, 0.1):
+            trial_params = params.copy()
+            trial_params["depth"] = depth
+            trial_params["learning_rate"] = lr
+
+            model = CatBoostClassifier(**trial_params)
+            model.fit(
+                X_train, y_train,
+                eval_set=(X_val, y_val),
+                early_stopping_rounds=50,
+                use_best_model=True,
+            )
+
+            val_ap = average_precision_score(y_val, model.predict_proba(X_val)[:, 1])
+            print(f"depth={depth}, lr={lr}, trees={model.tree_count_}, val AP={val_ap:.4f}")
+
+            if val_ap > best_val_ap:
+                best_val_ap = val_ap
+                best_model = model
+
+    model = best_model
+    val_ap = average_precision_score(y_val, model.predict_proba(X_val)[:, 1])
+    
+    test_scores = model.predict_proba(X_test)[:, 1]
+    test_ap_score = average_precision_score(y_test, test_scores)
+    top_10_pct = int(np.ceil(len(y_test) * 0.10))
+    test_lift_at_10_pct = lift(y_test, test_scores, top_10_pct)
+    
+    importances = model.get_feature_importance()
+    feature_names = model.feature_names_
+    
+    df_importances = pd.DataFrame({
+        'feature':feature_names,
+        'importances': importances
+    }).sort_values(by='importances', ascending=False)
+    
+    sample = X_test.sample(n=2000, random_state=random_state)
+    values = model.get_feature_importance(Pool(sample), type='ShapValues')
+    
+    shap_values = pd.DataFrame(values[:, :-1], columns=sample.columns)
+    
+    print(df_importances)
+    print(shap_values.abs().mean().sort_values(ascending=False).head(20))
+    
+    print(f"Val Average Precision: {val_ap:.4f}")
+    print(f"Test Average Precision: {test_ap_score:.4f}")
+    print(f"Test Lift@10%: {test_lift_at_10_pct:.4f}")
+
+
+def main():   
+    parser = ArgumentParser()
+    parser.add_argument("--boosting", action="store_true")
+    args = parser.parse_args()
+    
+    dataset = pd.read_parquet('synerise_dataset/dataset.parquet')
+    train, val, test = split_data(dataset)
+    X_train, y_train = split_xy(train)
+    X_val, y_val = split_xy(val)
+    X_test, y_test = split_xy(test)
+    
+    if args.boosting:
+        boosting(X_train, y_train, X_val, y_val, X_test, y_test)
+    else:
+        logreg(X_train, y_train, X_val, y_val, X_test, y_test)
+    
+if __name__ == "__main__":
+    main()

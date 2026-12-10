@@ -5,9 +5,9 @@ from pathlib import Path
 path = Path("synerise_dataset")
 
 def read_clean_parquet(
-    file_path: str | Path, *, columns=None, deduplicate=True
+    file_path: str | Path, *, columns=None, deduplicate=True, filters=None
 ) -> pd.DataFrame:
-    df = pd.read_parquet(file_path, columns=columns)
+    df = pd.read_parquet(file_path, columns=columns, filters=filters)
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
     if deduplicate:
@@ -19,13 +19,18 @@ def read_clean_parquet(
 
 def make_base_features(daily_counts: pd.DataFrame) -> pd.DataFrame:
     daily_counts = daily_counts.sort_index()
+    days = pd.Series(daily_counts.index.get_level_values("day"), index=daily_counts.index)
+    previous_buy_day = days.where(daily_counts["buy"].gt(0)).groupby(level="client_id", sort=False).ffill()
+    previous_buy_day = previous_buy_day.groupby(level="client_id", sort=False).shift()
+    eligible = (days - previous_buy_day).le(pd.Timedelta(days=60)).to_numpy()
+
     daily = daily_counts.reset_index(level="client_id")
     for action in daily_counts.columns:
         daily[f"{action}_active_days"] = daily[action].gt(0).astype("uint8")
     by_client = daily.groupby("client_id", sort=False)
-    result_df = pd.DataFrame(index=daily_counts.index)
+    result_df = pd.DataFrame(index=daily_counts.index[eligible])
     for win in (1, 7, 14, 30, 60):
-        totals = by_client.rolling(f"{win}D", closed="left", min_periods=0).sum()
+        totals = by_client.rolling(f"{win}D", closed="left", min_periods=0).sum().iloc[eligible]
         for action in daily_counts.columns:
             result_df[f"{action}_count_{win}d"] = totals[action].astype("uint32")
             result_df[f"{action}_active_days_{win}d"] = totals[f"{action}_active_days"].astype("uint8")
@@ -35,6 +40,7 @@ def make_base_features(daily_counts: pd.DataFrame) -> pd.DataFrame:
 
 def make_activity_features(last_timestamps: pd.DataFrame, base_features: pd.DataFrame, feature_names: list[str]) -> None:
     previous_timestamps = last_timestamps.groupby(level='client_id').ffill().groupby(level='client_id').shift(1)
+    previous_timestamps = previous_timestamps.reindex(base_features.index)
     days = pd.Series(data=base_features.index.get_level_values('day'), index=base_features.index)
     for name in feature_names:
         elapsed = (days - previous_timestamps[name]).dt.total_seconds() / 86400
@@ -181,6 +187,8 @@ def make_features() -> None:
         "visit": "page_visit.parquet",
         "search": "search_query.parquet",
     }
+    buyer_ids = pd.read_parquet(path / source_files["buy"], columns=["client_id"])["client_id"].dropna().unique()
+    buyer_filter = [("client_id", "in", buyer_ids)]
     counts_by_action = {}
     events_by_action = {}
     for action, filename in source_files.items():
@@ -189,6 +197,7 @@ def make_features() -> None:
             path / filename,
             columns=["client_id", "timestamp"] if is_search else None,
             deduplicate=not is_search,
+            filters=buyer_filter if action != "buy" else None,
         )
 
         hour = events['timestamp'].dt.hour
@@ -222,13 +231,13 @@ def make_features() -> None:
     names = ["night_count", "morning_count", "day_count", "weekend_count"]
 
     time_stats = daily_stats.loc[:, daily_stats.columns.get_level_values(1).isin(names)].sort_index().fillna(0)
+    del counts_by_action, daily_stats
     base_features = make_base_features(daily_counts)
     make_activity_features(last_timestamps, base_features, daily_counts.columns.tolist())
     make_buy_intervals_features(base_features, events_by_action['buy'][["client_id", "timestamp"]])
     make_timing_features(base_features, time_stats, daily_counts)
     make_conversion_features(base_features, events_by_action, "buy")
     make_conversion_features(base_features, events_by_action, "remove")
-    base_features = base_features[base_features['buy_count_60d'] > 0]
     make_target(base_features, events_by_action["buy"][["client_id", "timestamp"]])
     base_features = base_features.dropna(subset=["churn_14d"])
     base_features.to_parquet(path=path / 'dataset.parquet')
