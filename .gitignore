@@ -8,3 +8,5 @@ __pycache__/
 .ipynb_checkpoints/
 catboost_info/
 /catboost_best.cbm
+/interview_notes.md
+/synerise_churn_110_features.md

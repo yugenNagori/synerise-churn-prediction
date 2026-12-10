@@ -39,10 +39,16 @@ def get_model(boosting: bool, params: dict):
     if boosting:
         model = CatBoostClassifier(**params)
     else:
+        logreg_params = {
+            "solver": "saga",
+            "max_iter": 1000,
+            "random_state": random_state,
+            **params,
+        }
         model = Pipeline([
             ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
             ("scaler", StandardScaler()),
-            ("logreg", LogisticRegression(solver="saga", max_iter=1000, random_state=random_state)),
+            ("logreg", LogisticRegression(**logreg_params)),
         ])
     return model
 
@@ -54,8 +60,7 @@ def logreg(X_train, y_train, X_val, y_val, X_test, y_test):
 
     for C in np.linspace(0.1, 0.9, 3):
         for l1_ratio in np.linspace(0.2, 1, 3):
-            model = get_model(boosting=False, params={})
-            model.set_params(logreg__C=C, logreg__l1_ratio=l1_ratio)
+            model = get_model(boosting=False, params={"C": C, "l1_ratio": l1_ratio})
             model.fit(X_train, y_train)
 
             val_ap = average_precision_score(y_val, model.predict_proba(X_val)[:, 1])
@@ -147,15 +152,61 @@ def boosting(X_train, y_train, X_val, y_val, X_test, y_test):
     print(f"Test Lift@10%: {test_lift_at_10_pct:.4f}")
 
 
+def tune_boosting(X_train, y_train, X_val, y_val, n_trials=8):
+    import optuna
+
+    train_pool = Pool(X_train, label=y_train)
+    val_pool = Pool(X_val, label=y_val)
+
+    def objective(trial):
+        params = {
+            "depth": trial.suggest_int("depth", 6, 9),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.1, log=True),
+            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1.0, 20.0, log=True),
+        }
+        print(f"Trial {trial.number + 1}/{n_trials}, params={params}")
+        model = CatBoostClassifier(
+            **params,
+            iterations=1000,
+            eval_metric="PRAUC",
+            task_type="GPU",
+            devices="0",
+            random_seed=random_state,
+            verbose=False,
+            allow_writing_files=False,
+        )
+        model.fit(train_pool, eval_set=val_pool, early_stopping_rounds=50, use_best_model=True)
+
+        val_ap = average_precision_score(y_val, model.predict_proba(val_pool)[:, 1])
+        trial.set_user_attr("trees", model.tree_count_)
+        print(f"Trees: {model.tree_count_}, val AP: {val_ap:.6f}")
+        return val_ap
+
+    sampler = optuna.samplers.TPESampler(seed=random_state, n_startup_trials=3)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
+    study.enqueue_trial({"depth": 8, "learning_rate": 0.03, "l2_leaf_reg": 3.0})
+    study.optimize(objective, n_trials=n_trials)
+
+    print(f"Best params: {study.best_params}")
+    print(f"Best trees: {study.best_trial.user_attrs['trees']}")
+    print(f"Val Average Precision: {study.best_value:.6f}")
+
+
 def main():   
     parser = ArgumentParser()
-    parser.add_argument("--boosting", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--boosting", action="store_true")
+    mode.add_argument("--optuna", action="store_true")
     args = parser.parse_args()
     
     dataset = pd.read_parquet('synerise_dataset/dataset.parquet')
     train, val, test = split_data(dataset)
     X_train, y_train = split_xy(train)
     X_val, y_val = split_xy(val)
+    if args.optuna:
+        tune_boosting(X_train, y_train, X_val, y_val)
+        return
+
     X_test, y_test = split_xy(test)
     
     if args.boosting:
