@@ -116,6 +116,9 @@ def boosting(X_train, y_train, X_val, y_val, X_test, y_test):
                 best_model = model
 
     model = best_model
+    model_path = "catboost_best.cbm"
+    model.save_model(model_path)
+    print(f"Saved CatBoost model to {model_path}")
     val_ap = average_precision_score(y_val, model.predict_proba(X_val)[:, 1])
     
     test_scores = model.predict_proba(X_test)[:, 1]
