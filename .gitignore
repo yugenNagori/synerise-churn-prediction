@@ -1,0 +1,9 @@
+.env.*
+*.env
+/synerise_dataset/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.ipynb_checkpoints/
+catboost_info/
